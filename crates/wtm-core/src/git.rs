@@ -167,9 +167,10 @@ pub async fn run_git_bytes(
         }
         Err(err) => {
             let why = if err.kind() == std::io::ErrorKind::NotFound {
-                // Either git itself or the working directory is missing;
-                // mirror the ENOENT wording callers pattern-match on.
-                format!("spawn git ENOENT: {err}")
+                // Either git itself or the working directory is missing,
+                // and the OS error does not say which. The ENOENT wording
+                // is what callers pattern-match on.
+                format!("spawn git ENOENT: {}", missing(cwd))
             } else {
                 err.to_string()
             };
@@ -179,6 +180,16 @@ pub async fn run_git_bytes(
             ))
         }
     }
+}
+
+/// Which of the two things a spawn needs was missing: the folder it runs
+/// in, or git on `PATH` (named, so a report shows what a Finder launch got).
+fn missing(cwd: &Path) -> String {
+    if !cwd.is_dir() {
+        return format!("folder {} not found", cwd.display());
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    format!("git not found on PATH ({path})")
 }
 
 // MARK: Pure parsers
@@ -749,6 +760,13 @@ pub async fn add_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_spawn_says_whether_the_folder_or_git_is_missing() {
+        let gone = Path::new("/no/such/folder/for/wtm");
+        assert_eq!(missing(gone), "folder /no/such/folder/for/wtm not found");
+        assert!(missing(&std::env::temp_dir()).starts_with("git not found on PATH ("));
+    }
 
     #[test]
     fn parses_multiple_worktrees_with_branches_and_detached_heads() {
