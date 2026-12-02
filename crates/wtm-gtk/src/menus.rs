@@ -169,6 +169,7 @@ impl MenuHost {
     pub fn watch(&self, window: &gtk::Window) {
         let (target, button) = (self.edit_target.clone(), self.header_button().downgrade());
         let panel = self.inline.as_ref().map(|m| m.panel.downgrade());
+        let toggle = self.inline.as_ref().map(|m| m.toggle.downgrade());
         window.connect_focus_widget_notify(move |w| {
             let Some(f) = gtk::prelude::RootExt::focus(w) else {
                 return;
@@ -183,6 +184,9 @@ impl MenuHost {
                     .is_some_and(|b| &f == b.upcast_ref::<gtk::Widget>() || f.is_ancestor(&b));
             if !in_menu {
                 target.borrow().set(Some(&f));
+                if let Some(toggle) = toggle.as_ref().and_then(|t| t.upgrade()) {
+                    toggle.set_active(false);
+                }
             }
         });
     }
@@ -414,14 +418,6 @@ impl InlineMenu {
                 panel.set_visible(false);
             }
         });
-        let focus = gtk::EventControllerFocus::new();
-        let toggle = self.toggle.downgrade();
-        focus.connect_leave(move |_| {
-            if let Some(toggle) = toggle.upgrade() {
-                toggle.set_active(false);
-            }
-        });
-        self.panel.add_controller(focus);
         let (toggle, panel) = (self.toggle.clone(), self.panel.clone());
         let outside = gtk::GestureClick::new();
         outside.set_button(0);
