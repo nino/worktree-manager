@@ -414,6 +414,14 @@ impl InlineMenu {
                 panel.set_visible(false);
             }
         });
+        let focus = gtk::EventControllerFocus::new();
+        let toggle = self.toggle.downgrade();
+        focus.connect_leave(move |_| {
+            if let Some(toggle) = toggle.upgrade() {
+                toggle.set_active(false);
+            }
+        });
+        self.panel.add_controller(focus);
         let (toggle, panel) = (self.toggle.clone(), self.panel.clone());
         let outside = gtk::GestureClick::new();
         outside.set_button(0);
