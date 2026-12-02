@@ -36,6 +36,7 @@ enum Shape {
 pub struct MenuHost {
     app: gtk::Application,
     pub button: gtk::MenuButton,
+    inline: Option<InlineMenu>,
     model: gio::Menu,
     items: Rc<RefCell<HashMap<String, ItemState>>>,
     installed: RefCell<Vec<String>>,
@@ -139,6 +140,7 @@ impl MenuHost {
         MenuHost {
             app: app.clone(),
             button,
+            inline: InlineMenu::for_wslg(),
             model,
             items: Rc::default(),
             installed: RefCell::new(Vec::new()),
@@ -148,16 +150,34 @@ impl MenuHost {
         }
     }
 
+    pub fn header_button(&self) -> &gtk::Widget {
+        match &self.inline {
+            Some(menu) => menu.toggle.upcast_ref(),
+            None => self.button.upcast_ref(),
+        }
+    }
+
+    pub fn mount(&self, overlay: &gtk::Overlay, window: &gtk::Window) {
+        if let Some(menu) = &self.inline {
+            menu.mount(overlay, window, self.edit_target.clone());
+        }
+    }
+
     /// Follow the keyboard in `window`, for the Edit items. Chosen from the
     /// menu, they would otherwise act on the menu's own item, which holds
     /// the keyboard while the menu is open: they act on what had it before.
     pub fn watch(&self, window: &gtk::Window) {
-        let (target, button) = (self.edit_target.clone(), self.button.downgrade());
+        let (target, button) = (self.edit_target.clone(), self.header_button().downgrade());
+        let panel = self.inline.as_ref().map(|m| m.panel.downgrade());
         window.connect_focus_widget_notify(move |w| {
             let Some(f) = gtk::prelude::RootExt::focus(w) else {
                 return;
             };
             let in_menu = f.ancestor(gtk::Popover::static_type()).is_some()
+                || panel
+                    .as_ref()
+                    .and_then(|p| p.upgrade())
+                    .is_some_and(|p| f.is_ancestor(&p))
                 || button
                     .upgrade()
                     .is_some_and(|b| &f == b.upcast_ref::<gtk::Widget>() || f.is_ancestor(&b));
@@ -188,6 +208,9 @@ impl MenuHost {
             .collect();
         if *self.shape.borrow() != shape {
             self.rebuild(menus);
+            if let Some(menu) = &self.inline {
+                menu.populate(&self.model);
+            }
             *self.shape.borrow_mut() = shape;
         }
         let items = self.items.borrow();
@@ -315,6 +338,159 @@ impl MenuHost {
             }
         }
         section.append_item(&item);
+    }
+}
+
+/// WSLg can leave a native popup on the Windows desktop after its parent
+/// moves or minimizes. Keep this menu on the same surface as its button.
+struct InlineMenu {
+    toggle: gtk::ToggleButton,
+    panel: gtk::ScrolledWindow,
+    rows: gtk::Box,
+}
+
+impl InlineMenu {
+    fn for_wslg() -> Option<Self> {
+        let display = gtk::gdk::Display::default()?.name();
+        if !std::path::Path::new("/mnt/wslg/versions.txt").exists()
+            || !matches!(display.as_str(), "wayland-0" | ":0" | ":0.0")
+        {
+            return None;
+        }
+        let toggle = gtk::ToggleButton::builder()
+            .icon_name("open-menu-symbolic")
+            .build();
+        crate::util::set_hint(&toggle, "Main menu", true);
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let panel = gtk::ScrolledWindow::builder()
+            .child(&rows)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .has_frame(true)
+            .visible(false)
+            .build();
+        panel.add_css_class("background");
+        Some(Self {
+            toggle,
+            panel,
+            rows,
+        })
+    }
+
+    fn mount(&self, overlay: &gtk::Overlay, window: &gtk::Window, target: EditTarget) {
+        overlay.add_overlay(&self.panel);
+        let toggle = self.toggle.clone();
+        let rows = self.rows.clone();
+        overlay.connect_get_child_position(move |overlay, _| {
+            let anchor = toggle.compute_bounds(overlay)?;
+            let width = rows
+                .measure(gtk::Orientation::Horizontal, -1)
+                .1
+                .min(overlay.width());
+            let height = rows
+                .measure(gtk::Orientation::Vertical, width)
+                .1
+                .min(overlay.height());
+            let x = (anchor.x() + anchor.width()) as i32 - width;
+            Some(gtk::gdk::Rectangle::new(
+                x.clamp(0, overlay.width() - width),
+                0,
+                width,
+                height,
+            ))
+        });
+        let panel = self.panel.clone();
+        self.toggle.connect_toggled(move |toggle| {
+            if toggle.is_active() {
+                panel.set_visible(true);
+                panel.vadjustment().set_value(0.0);
+                panel.child_focus(gtk::DirectionType::TabForward);
+            } else {
+                let previous = target.borrow().upgrade();
+                if crate::util::has_keyboard(&panel) {
+                    if let Some(w) = previous {
+                        w.grab_focus();
+                    }
+                }
+                panel.set_visible(false);
+            }
+        });
+        let (toggle, panel) = (self.toggle.clone(), self.panel.clone());
+        let outside = gtk::GestureClick::new();
+        outside.set_button(0);
+        outside.set_propagation_phase(gtk::PropagationPhase::Capture);
+        outside.connect_pressed(move |g, _, x, y| {
+            if toggle.is_active() {
+                let hit = g
+                    .widget()
+                    .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
+                if !hit.is_some_and(|w| {
+                    w == toggle || w.is_ancestor(&toggle) || w == panel || w.is_ancestor(&panel)
+                }) {
+                    toggle.set_active(false);
+                }
+            }
+        });
+        window.add_controller(outside);
+        let toggle = self.toggle.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if (key == gtk::gdk::Key::F10 && mods.is_empty())
+                || (toggle.is_active() && key == gtk::gdk::Key::Escape)
+            {
+                toggle.set_active(!toggle.is_active());
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+        let toggle = self.toggle.clone();
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() {
+                toggle.set_active(false);
+            }
+        });
+    }
+
+    fn populate(&self, model: &gio::Menu) {
+        while let Some(child) = self.rows.first_child() {
+            self.rows.remove(&child);
+        }
+        for i in 0..model.n_items() {
+            let Some(section) = model.item_link(i, "section") else {
+                continue;
+            };
+            if i > 0 {
+                self.rows
+                    .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            for j in 0..section.n_items() {
+                let attr = |key| section.item_attribute_value(j, key, None)?.get::<String>();
+                let (Some(label), Some(action)) = (attr("label"), attr("action")) else {
+                    continue;
+                };
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+                let text = gtk::Label::new(Some(&label));
+                text.set_xalign(0.0);
+                text.set_hexpand(true);
+                row.append(&text);
+                if let Some(accel) = attr("accel") {
+                    row.append(&gtk::ShortcutLabel::new(&accel));
+                }
+                let button = gtk::Button::builder()
+                    .child(&row)
+                    .action_name(&action)
+                    .build();
+                button.add_css_class("flat");
+                let toggle = self.toggle.downgrade();
+                button.connect_clicked(move |_| {
+                    if let Some(t) = toggle.upgrade() {
+                        t.set_active(false);
+                    }
+                });
+                self.rows.append(&button);
+            }
+        }
     }
 }
 

@@ -171,6 +171,7 @@ impl Inner {
 
         let main = MainW::new(view, self.menus.borrow().as_ref());
         if let Some(m) = self.menus.borrow().as_ref() {
+            m.mount(&main.root, &window);
             m.watch(&window);
         }
         window.set_titlebar(Some(&main.header));
@@ -273,7 +274,7 @@ struct ToolW {
 
 pub(crate) struct MainW {
     header: gtk::HeaderBar,
-    root: gtk::Box,
+    root: gtk::Overlay,
     tools: RefCell<Vec<ToolW>>,
     tool_shape: RefCell<Vec<String>>,
     pub search: Option<gtk::SearchEntry>,
@@ -361,7 +362,7 @@ impl MainW {
             tools.push(t);
         }
         if let Some(m) = menus {
-            header.pack_end(&m.button);
+            header.pack_end(m.header_button());
         }
         for w in after_flex.iter().rev() {
             header.pack_end(w);
@@ -387,9 +388,11 @@ impl MainW {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&stack));
         overlay.add_overlay(&activity);
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&notice_box);
-        root.append(&overlay);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&notice_box);
+        content.append(&overlay);
+        let root = gtk::Overlay::new();
+        root.set_child(Some(&content));
 
         MainW {
             header,
